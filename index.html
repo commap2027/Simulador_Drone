@@ -2367,7 +2367,7 @@ class MainEngine {
       this.socket.emit('join_airspace', {username: authSys.currentUser || 'Piloto', droneType: this.droneType});
       return;
     }
-    const serverUrl = (window.AEROENGINE_SERVER_URL || 'https://app-drone.onrender.com').replace(/\/$/, '');
+    const serverUrl = (window.AEROENGINE_SERVER_URL || 'https://simulador-drone.onrender.com').replace(/\/$/, '');
     this.socket = io(serverUrl, { transports: ['websocket', 'polling'], reconnection: true, timeout: 12000 });
     this.socket.on('connect', () => {
       this.showMsg('CONEXÃO MULTIPLAYER ESTABELECIDA', 'var(--dji-green)');
