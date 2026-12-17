@@ -1291,7 +1291,7 @@ class UserSystem {
 
     // Acorda o servidor (Render dorme quando fica parado) assim que a página abre
     wakeServer() {
-        const base = (window.AEROENGINE_SERVER_URL || 'https://app-drone.onrender.com').replace(/\/$/, '');
+        const base = (window.AEROENGINE_SERVER_URL || 'https://simulador-drone.onrender.com').replace(/\/$/, '');
         try { fetch(base + '/healthz/render', { cache: 'no-store' }).catch(() => {}); } catch (e) {}
     }
 
