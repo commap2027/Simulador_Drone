@@ -110,7 +110,7 @@
         if (p[0] !== 0x55 || crc8(p, 3) !== p[3] || len < 13) { i++; continue; }
         if (p.length < len) break;               // pacote incompleto: espera o restante
         if (crc16(p, len - 2) !== (p[len - 2] | (p[len - 1] << 8))) { i++; continue; }
-        if (onPacket) onPacket({ len, sender: p[4], receiver: p[5], type: p[8], set: p[9], id: p[10] });
+        if (onPacket) onPacket({ len, sender: p[4], receiver: p[5], type: p[8], set: p[9], id: p[10], bytes: p.subarray(0, len) });
         // resposta (bit 7) ao comando 06/01, com os seis canais
         if ((p[8] & 0x80) && p[9] === 0x06 && p[10] === 0x01 && len >= 31) {
           const reading = {};
@@ -122,6 +122,101 @@
       buf = buf.slice(i);
       return readings;
     };
+  }
+
+  // ---------------- Chave de modo de voo C / N / S ----------------
+  // O pacote de sticks do RC 2 não traz a chave. Em vez de supor onde ela está, o módulo aprende:
+  // o usuário põe a chave em C, N, S e C de novo, e procuramos o byte (de qualquer pacote recebido)
+  // que fica estável em cada posição, é diferente nas três e volta ao valor original.
+  const MODE_STORE = 'rc2.modeMap.v1';
+  const MODE_NAMES = ['C', 'N', 'S'];
+  const STICK_BYTES = new Set();
+  Object.values(CHANNELS).forEach(at => { STICK_BYTES.add(at); STICK_BYTES.add(at + 1); });
+  let modeCfg = null;            // { msg: '80:06/01:32', idx: 11, values: [vC, vN, vS] }
+  let modeNow = null;            // 0 = C, 1 = N, 2 = S, null = desconhecido
+  let learning = null;           // { snap: Map<chave, Set<valor>> } só durante a captura
+  try { modeCfg = JSON.parse(localStorage.getItem(MODE_STORE) || 'null'); } catch (_) { modeCfg = null; }
+
+  const msgKey = p => `${hex2(p.type)}:${hex2(p.set)}/${hex2(p.id)}:${p.len}`;
+
+  function onDuml(p) {
+    if (learning) {
+      const mk = msgKey(p), end = p.len - 2;
+      for (let i = 11; i < end; i++) {
+        if (p.set === 0x06 && p.id === 0x01 && STICK_BYTES.has(i)) continue;   // valores dos sticks mudam sempre
+        const k = `${mk}@${i}`;
+        let set = learning.snap.get(k);
+        if (!set) { set = new Set(); learning.snap.set(k, set); }
+        set.add(p.bytes[i]);
+      }
+    }
+    if (modeCfg && msgKey(p) === modeCfg.msg) {
+      const pos = modeCfg.values.indexOf(p.bytes[modeCfg.idx]);
+      if (pos >= 0) modeNow = pos;
+    }
+  }
+
+  /** caps = uma captura por passo; order = posição da chave em cada passo (C, N, S, C). */
+  function findModeByte(caps, order) {
+    order = order || [0, 1, 2, 0];
+    const found = [];
+    for (const k of caps[0].keys()) {
+      const byPos = [];
+      let ok = true;
+      for (let n = 0; n < caps.length && ok; n++) {
+        const set = caps[n].get(k);
+        if (!set || set.size !== 1) { ok = false; break; }
+        const v = [...set][0], pos = order[n];
+        if (byPos[pos] === undefined) byPos[pos] = v; else if (byPos[pos] !== v) ok = false;
+      }
+      if (ok && byPos.length === 3 && new Set(byPos).size === 3) found.push({ key: k, values: byPos });
+    }
+    const fast = c => (c.key.includes(':06/01:') ? 0 : 1);       // prefere o pacote de sticks (50 Hz)
+    return found.sort((a, b) => fast(a) - fast(b) || a.key.localeCompare(b.key));
+  }
+
+  const LEARN_STEPS = ['C (Cine)', 'N (Normal)', 'S (Sport)', 'C (Cine) de novo'];
+  let learnCaps = null, learnBusy = false, modeBtn = null, modeMsg = '';
+
+  async function learnClick(ev) {
+    if (learnBusy) return;
+    if (ev && ev.shiftKey) {                                    // Shift + clique apaga a configuração
+      modeCfg = null; modeNow = null; learnCaps = null; modeMsg = '';
+      try { localStorage.removeItem(MODE_STORE); } catch (_) { /* ok */ }
+      log('chave C/N/S: configuração apagada');
+      return;
+    }
+    if (!session || !session.gotReading) { modeMsg = 'Conecte o RC 2 primeiro'; setTimeout(() => { modeMsg = ''; }, 2500); return; }
+    if (!learnCaps) { learnCaps = []; log('chave C/N/S: aprendizado iniciado'); return; }   // 1º clique só mostra o passo
+    learnBusy = true;
+    const step = learnCaps.length;
+    modeMsg = `Lendo ${LEARN_STEPS[step]}… não mexa`;
+    learning = { snap: new Map() };
+    await sleep(600);                                           // dá tempo de a chave assentar
+    learning.snap = new Map();
+    await sleep(3000);                                          // pacotes lentos (00/81) chegam ~1x por segundo
+    learnCaps.push(learning.snap);
+    learning = null;
+    learnBusy = false;
+    if (learnCaps.length < LEARN_STEPS.length) { modeMsg = ''; return; }
+    const caps = learnCaps; learnCaps = null;
+    const found = findModeByte(caps);
+    log(`chave C/N/S: bytes observados por passo = ${caps.map(c => c.size).join(', ')}; candidatos = ${found.length}`);
+    found.slice(0, 8).forEach(c => log(`  candidato ${c.key} valores C/N/S = ${c.values.join('/')}`));
+    if (!found.length) { modeMsg = 'Não achei a chave nos dados do RC 2. Veja o log 🛠'; setTimeout(() => { modeMsg = ''; }, 6000); return; }
+    const [msg, idx] = found[0].key.split('@');
+    modeCfg = { msg, idx: Number(idx), values: found[0].values };
+    modeNow = null;
+    try { localStorage.setItem(MODE_STORE, JSON.stringify(modeCfg)); } catch (_) { /* sem armazenamento: vale só nesta sessão */ }
+    log(`chave C/N/S: usando ${found[0].key} -> ${JSON.stringify(modeCfg.values)}`);
+    modeMsg = '';
+  }
+
+  function modeLabel() {
+    if (modeMsg) return `🎚 ${modeMsg}`;
+    if (learnCaps) return `🎚 Ponha a chave em ${LEARN_STEPS[learnCaps.length]} e clique aqui (${learnCaps.length + 1}/${LEARN_STEPS.length})`;
+    if (modeCfg) return `🎚 Chave: ${modeNow == null ? '?' : MODE_NAMES[modeNow]}`;
+    return '🎚 Configurar chave C/N/S';
   }
 
   // ---------------- USB ----------------
@@ -178,7 +273,7 @@
   async function teardown() {
     attemptId++;
     const s = session, dev = currentDevice;
-    session = null; last = null; connecting = false; currentDevice = null;
+    session = null; last = null; modeNow = null; connecting = false; currentDevice = null;
     if (s) s.alive = false;
     const target = (s && s.device) || dev;
     if (target) { try { await withTimeout(target.close(), 2000, 'device.close'); } catch (_) { /* já fechado */ } }
@@ -255,6 +350,7 @@
 
   async function readLoop(s) {
     const feed = createParser(p => {
+      onDuml(p);
       if (s.unknownLogged < 12 && !(p.set === 0x06 && p.id === 0x01)) {
         s.unknownLogged++;
         log(`pacote DUML: de ${hex2(p.sender)} para ${hex2(p.receiver)} tipo ${hex2(p.type)} cmd ${hex2(p.set)}/${hex2(p.id)} len ${p.len}`);
@@ -348,7 +444,9 @@
 
   /** Estado atual dos sticks (-1..1) ou null quando não há leitura recente. */
   function read() {
-    return session && session.gotReading && last && performance.now() - lastAt < STALE_MS ? last : null;
+    if (!(session && session.gotReading && last && performance.now() - lastAt < STALE_MS)) return null;
+    last.mode = modeCfg ? modeNow : null;                       // 0 = C, 1 = N, 2 = S
+    return last;
   }
 
   // ---------------- Botão de status + painel de diagnóstico ----------------
@@ -386,7 +484,13 @@
     const logBtn = mkBtn('🛠', 'Diagnóstico do RC 2');
     logBtn.addEventListener('click', () => { logBtn.blur(); toggleLog(); });
 
+    modeBtn = mkBtn('🎚 Configurar chave C/N/S', 'Clique para configurar a chave de modo (C/N/S). Shift+clique apaga a configuração.');
+    modeBtn.style.maxWidth = '60vw';
+    modeBtn.addEventListener('click', ev => { modeBtn.blur(); learnClick(ev); });
+    setInterval(() => { const t = modeLabel(); if (modeBtn.textContent !== t) modeBtn.textContent = t; }, 250);
+
     bar.appendChild(ui);
+    bar.appendChild(modeBtn);
     bar.appendChild(logBtn);
     document.body.appendChild(bar);
     buildLogPanel();
@@ -457,7 +561,7 @@
     if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
   }
 
-  const api = { read, connect, createParser, STICK_REQUEST, crc8, crc16, getLog: () => logLines.join('\n'), _connectDevice: connectDevice, _cfg: CFG };
+  const api = { read, connect, createParser, findModeByte, STICK_REQUEST, crc8, crc16, getLog: () => logLines.join('\n'), _connectDevice: connectDevice, _cfg: CFG };
   if (typeof window !== 'undefined') window.RC2 = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();
