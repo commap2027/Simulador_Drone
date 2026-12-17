@@ -1,9 +1,18 @@
 /*
- * Controle DJI RC 2 (RC com tela do Mini 4 Pro) via WebUSB.
+ * Controle DJI RC 2 (RC com tela do Mini 4 Pro) via WebUSB  —  v2 (com diagnóstico)
  *
  * O RC 2 NÃO se apresenta ao computador como joystick. Os sticks são lidos pela interface
  * USB "bulk" do controle, usando o protocolo DUML da DJI. Este módulo envia somente o
  * pedido de leitura dos sticks: não altera configurações nem firmware.
+ *
+ * Novidades da v2:
+ *  - Todo passo USB (open, claimInterface, transferOut) tem timeout: nada fica preso em
+ *    "Conectando ao RC 2…" para sempre.
+ *  - Clicar no botão sempre recomeça a conexão do zero (antes, uma abertura travada
+ *    bloqueava novos cliques).
+ *  - Testa todas as interfaces "bulk" candidatas até achar a que responde.
+ *  - Painel de diagnóstico (botão 🛠): descritores USB, bytes enviados/recebidos e valores
+ *    dos sticks ao vivo. O botão "Copiar" leva o log completo para análise.
  *
  * Protocolo baseado em https://github.com/rusty407/dji-rc2-linux-joystick (licença MIT).
  * Exige Chrome ou Edge e uma página em https:// ou http://localhost.
@@ -19,6 +28,51 @@
   const STALE_MS = 300;                         // sem resposta por esse tempo = sticks neutros
   // Posição (dentro do pacote) de cada canal na resposta 06/01
   const CHANNELS = { roll: 12, pitch: 15, throttle: 18, yaw: 21, gimbal: 24, zoom: 27 };
+  // Tempos limite (ms). Mutável para testes.
+  const CFG = { step: 4000, out: 1500, probe: 3000 };
+
+  // ---------------- Log / diagnóstico ----------------
+  const logLines = [];
+  let logEl = null, axesEl = null, logOpen = false, renderQueued = false;
+
+  function log(msg) {
+    const t = (performance.now() / 1000).toFixed(1).padStart(6);
+    logLines.push(`${t}s ${msg}`);
+    if (logLines.length > 300) logLines.shift();
+    if (typeof console !== 'undefined' && console.log) console.log('[RC2]', msg);
+    renderLog();
+  }
+
+  function renderLog() {
+    if (!logOpen || !logEl || renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      logEl.textContent = logLines.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    });
+  }
+
+  const hex2 = n => n.toString(16).padStart(2, '0');
+  const hex4 = n => n.toString(16).padStart(4, '0');
+  const hexBytes = (u8, max = 48) =>
+    Array.from(u8.subarray(0, max)).map(hex2).join(' ') + (u8.length > max ? ` … (+${u8.length - max})` : '');
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  function withTimeout(promise, ms, label) {
+    let timer;
+    promise.catch(() => { /* evita "unhandled rejection" se perder a corrida */ });
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error(`${label} não respondeu em ${(ms / 1000).toFixed(1)}s`);
+        e.name = 'TimeoutError';
+        e.step = label;
+        reject(e);
+      }, ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
 
   // ---------------- DUML ----------------
   function crc(data, len, poly, seed) {
@@ -38,8 +92,11 @@
     return m <= DEADZONE ? 0 : Math.sign(v) * (m - DEADZONE) / (1 - DEADZONE);
   }
 
-  /** Recebe bytes em qualquer fatiamento e devolve as leituras de stick com CRC válido. */
-  function createParser() {
+  /**
+   * Recebe bytes em qualquer fatiamento e devolve as leituras de stick com CRC válido.
+   * `onPacket` (opcional) é chamado para QUALQUER pacote DUML com CRC válido (diagnóstico).
+   */
+  function createParser(onPacket) {
     let buf = new Uint8Array(0);
     return function feed(chunk) {
       const joined = new Uint8Array(buf.length + chunk.length);
@@ -53,6 +110,7 @@
         if (p[0] !== 0x55 || crc8(p, 3) !== p[3] || len < 13) { i++; continue; }
         if (p.length < len) break;               // pacote incompleto: espera o restante
         if (crc16(p, len - 2) !== (p[len - 2] | (p[len - 1] << 8))) { i++; continue; }
+        if (onPacket) onPacket({ len, sender: p[4], receiver: p[5], type: p[8], set: p[9], id: p[10] });
         // resposta (bit 7) ao comando 06/01, com os seis canais
         if ((p[8] & 0x80) && p[9] === 0x06 && p[10] === 0x01 && len >= 31) {
           const reading = {};
@@ -68,60 +126,157 @@
 
   // ---------------- USB ----------------
   const supported = typeof navigator !== 'undefined' && !!navigator.usb;
-  let session = null;          // { device, iface, epIn, epOut, alive }
+  let session = null;          // { device, iface, epIn, epOut, alive, ... }
+  let currentDevice = null;    // dispositivo da tentativa em andamento (para poder fechar se travar)
+  let attemptId = 0;           // invalida tentativas antigas
   let connecting = false;
   let last = null, lastAt = 0;
   let ui = null;
 
-  function findInterface(device) {
-    const found = [];
+  /** Todas as interfaces com endpoints bulk IN e OUT, as mais prováveis primeiro. */
+  function findCandidates(device) {
+    const primary = [], fallback = [];
     for (const itf of device.configuration.interfaces) {
-      const alt = itf.alternate;
-      if (alt.interfaceClass !== 0xff || alt.interfaceSubclass === 0x42) continue;   // 0x42 = ADB
-      const epIn = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'in');
-      const epOut = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'out');
-      if (epIn && epOut) found.push({ iface: itf.interfaceNumber, epIn: epIn.endpointNumber, epOut: epOut.endpointNumber });
+      for (const alt of itf.alternates) {
+        const epIn = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'in');
+        const epOut = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'out');
+        if (!epIn || !epOut) continue;
+        const cand = { iface: itf.interfaceNumber, alt: alt.alternateSetting, epIn: epIn.endpointNumber, epOut: epOut.endpointNumber };
+        if (alt.interfaceClass === 0xff && alt.interfaceSubclass !== 0x42) primary.push(cand);   // 0x42 = ADB
+        else if (alt.interfaceSubclass !== 0x42) fallback.push(cand);
+      }
     }
-    return found.sort((a, b) => a.iface - b.iface)[0];
+    const byIface = (a, b) => a.iface - b.iface || a.alt - b.alt;
+    return primary.sort(byIface).concat(fallback.sort(byIface));
   }
 
-  async function open(device) {
-    if (session || connecting) return;
-    connecting = true;
-    setStatus('wait', 'Conectando ao RC 2…');
-    try {
-      await device.open();
-      if (!device.configuration) await device.selectConfiguration(1);
-      const found = findInterface(device);
-      if (!found) throw new Error('interface de leitura não encontrada. Espere o RC 2 terminar de ligar e reconecte o cabo.');
-      await device.claimInterface(found.iface);
-      session = { device, ...found, alive: true };
-      last = null; lastAt = performance.now();
-      readLoop(session);
-      pollLoop(session);
-    } catch (err) {
-      try { await device.close(); } catch (_) { /* já fechado */ }
-      console.error('[RC2]', err);
-      const denied = err && (err.name === 'SecurityError' || err.name === 'NetworkError');
-      setStatus('error', denied
-        ? 'USB ocupado ou sem permissão. Feche o DJI Assistant 2 e veja CONTROLE_RC2.md.'
-        : `Falha no RC 2: ${err.message}`);
-    } finally {
-      connecting = false;
+  function dumpDevice(device) {
+    log(`Dispositivo: ${device.manufacturerName || '?'} / ${device.productName || '?'}  VID ${hex4(device.vendorId)} PID ${hex4(device.productId)}  serial ${device.serialNumber || '?'}`);
+    for (const cfg of device.configurations || []) {
+      log(`Configuração ${cfg.configurationValue}${device.configuration && device.configuration.configurationValue === cfg.configurationValue ? ' (ativa)' : ''}`);
+      for (const itf of cfg.interfaces) {
+        for (const alt of itf.alternates) {
+          log(`  Interface ${itf.interfaceNumber}.${alt.alternateSetting}  classe ${hex2(alt.interfaceClass)} sub ${hex2(alt.interfaceSubclass)} proto ${hex2(alt.interfaceProtocol)}  nome=${alt.interfaceName || '-'}  claimed=${itf.claimed}`);
+          for (const ep of alt.endpoints) log(`    EP ${ep.endpointNumber} ${ep.direction} ${ep.type} (máx ${ep.packetSize} B)`);
+        }
+      }
     }
+  }
+
+  async function openDevice(device) {
+    await withTimeout(device.open(), CFG.step, 'device.open');
+    if (!device.configuration) await withTimeout(device.selectConfiguration(1), CFG.step, 'selectConfiguration');
+  }
+
+  async function resetDevice(device) {
+    try { await withTimeout(device.close(), 2000, 'device.close'); } catch (e) { log(`close: ${e.message}`); }
+    await sleep(150);
+    await openDevice(device);
+  }
+
+  /** Encerra tudo (sessão e tentativa em andamento). Seguro de chamar a qualquer momento. */
+  async function teardown() {
+    attemptId++;
+    const s = session, dev = currentDevice;
+    session = null; last = null; connecting = false; currentDevice = null;
+    if (s) s.alive = false;
+    const target = (s && s.device) || dev;
+    if (target) { try { await withTimeout(target.close(), 2000, 'device.close'); } catch (_) { /* já fechado */ } }
+  }
+
+  async function connectDevice(device) {
+    await teardown();
+    const my = ++attemptId;
+    connecting = true;
+    currentDevice = device;
+    log('--- nova tentativa de conexão ---');
+    setStatus('wait', 'Conectando ao RC 2…');
+    const stats = { rx: 0, bytes: 0, tx: 0 };
+    try {
+      await openDevice(device);
+      dumpDevice(device);
+      const cands = findCandidates(device);
+      if (!cands.length) {
+        const e = new Error('nenhuma interface USB "bulk" encontrada');
+        e.name = 'NoResponse';
+        e.hint = 'RC 2 sem interface de leitura. Espere ele ligar por completo, troque o cabo (precisa ser de dados) e veja o log 🛠.';
+        throw e;
+      }
+      for (let k = 0; k < cands.length; k++) {
+        if (my !== attemptId) return;
+        const s = await tryCandidate(device, cands[k], my, stats);
+        if (s) return;                                 // conectou
+        if (my !== attemptId) return;
+        if (k < cands.length - 1) await resetDevice(device);
+      }
+      const e = new Error('sem leitura válida');
+      e.name = 'NoResponse';
+      e.hint = stats.rx === 0
+        ? 'O RC 2 não respondeu ao pedido de sticks (nenhum byte recebido). Abra o log 🛠 e envie o texto para análise.'
+        : 'O RC 2 respondeu, mas sem o pacote de sticks esperado (formato/firmware diferente). Abra o log 🛠 e envie o texto para análise.';
+      throw e;
+    } catch (err) {
+      if (my !== attemptId) return;
+      log(`ERRO: ${err.name}: ${err.message}`);
+      session = null;
+      try { await withTimeout(device.close(), 2000, 'device.close'); } catch (_) { /* ok */ }
+      setStatus('error', friendly(err));
+    } finally {
+      if (my === attemptId) { connecting = false; currentDevice = null; }
+    }
+  }
+
+  async function tryCandidate(device, cand, my, stats) {
+    log(`Testando interface ${cand.iface}.${cand.alt}  (EP in ${cand.epIn} / out ${cand.epOut})`);
+    setStatus('wait', `RC 2: testando interface ${cand.iface}…`);
+    await withTimeout(device.claimInterface(cand.iface), CFG.step, 'claimInterface');
+    if (cand.alt) await withTimeout(device.selectAlternateInterface(cand.iface, cand.alt), CFG.step, 'selectAlternateInterface');
+    for (const [dir, ep] of [['in', cand.epIn], ['out', cand.epOut]]) {
+      try { await withTimeout(device.clearHalt(dir, ep), 1500, 'clearHalt'); } catch (e) { log(`clearHalt ${dir}: ${e.message}`); }
+    }
+    const s = {
+      device, iface: cand.iface, epIn: cand.epIn, epOut: cand.epOut,
+      alive: true, probing: true, gotReading: false, rx: 0, rxBytes: 0, tx: 0, unknownLogged: 0
+    };
+    session = s; last = null; lastAt = performance.now();
+    readLoop(s);
+    pollLoop(s);
+
+    const t0 = performance.now();
+    while (my === attemptId && s.alive && !s.gotReading && performance.now() - t0 < CFG.probe) await sleep(40);
+    s.probing = false;
+    stats.rx += s.rx; stats.bytes += s.rxBytes; stats.tx += s.tx;
+    if (s.gotReading && s.alive && my === attemptId) { log(`Interface ${cand.iface} respondeu. Conectado.`); return s; }
+    log(`Interface ${cand.iface}: sem leitura válida (TX ${s.tx}, RX ${s.rx} pacotes / ${s.rxBytes} bytes)`);
+    s.alive = false;
+    if (session === s) session = null;
+    return null;
   }
 
   async function readLoop(s) {
-    const feed = createParser();
+    const feed = createParser(p => {
+      if (s.unknownLogged < 12 && !(p.set === 0x06 && p.id === 0x01)) {
+        s.unknownLogged++;
+        log(`pacote DUML: de ${hex2(p.sender)} para ${hex2(p.receiver)} tipo ${hex2(p.type)} cmd ${hex2(p.set)}/${hex2(p.id)} len ${p.len}`);
+      }
+    });
     try {
       while (s.alive) {
         const res = await s.device.transferIn(s.epIn, 1024);
+        if (!s.alive) return;
         if (res.status === 'stall') { await s.device.clearHalt('in', s.epIn); continue; }
         if (!res.data || !res.data.byteLength) continue;
-        const readings = feed(new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength));
-        if (readings.length && s.alive) {
+        const bytes = new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
+        s.rx++; s.rxBytes += bytes.length;
+        if (s.rx <= 10) log(`RX #${s.rx} (${bytes.length} B): ${hexBytes(bytes)}`);
+        const readings = feed(bytes);
+        if (readings.length) {
           last = readings[readings.length - 1];
           lastAt = performance.now();
+          if (!s.gotReading) {
+            s.gotReading = true;
+            log(`Primeira leitura válida: ${JSON.stringify(last, (k, v) => typeof v === 'number' ? Math.round(v * 100) / 100 : v)}`);
+          }
           setStatus('ok', '🎮 RC 2 conectado');
         }
       }
@@ -133,9 +288,12 @@
   async function pollLoop(s) {
     try {
       while (s.alive) {
-        await s.device.transferOut(s.epOut, STICK_REQUEST);
-        await new Promise(r => setTimeout(r, POLL_MS));
-        if (s.alive && performance.now() - lastAt > 1500) setStatus('wait', 'RC 2 sem resposta. Verifique o cabo.');
+        const res = await withTimeout(s.device.transferOut(s.epOut, STICK_REQUEST), CFG.out, 'transferOut');
+        if (res && res.status === 'stall') await s.device.clearHalt('out', s.epOut);
+        s.tx++;
+        if (s.tx <= 3) log(`TX #${s.tx}: ${hexBytes(STICK_REQUEST)}`);
+        await sleep(POLL_MS);
+        if (s.alive && s.gotReading && performance.now() - lastAt > 1500) setStatus('wait', 'RC 2 sem resposta. Verifique o cabo.');
       }
     } catch (err) {
       drop(s, err);
@@ -145,67 +303,161 @@
   function drop(s, err) {
     if (!s.alive) return;
     s.alive = false;
-    if (session === s) session = null;
-    last = null;
+    if (session === s) { session = null; last = null; }
+    log(`conexão encerrada: ${err && err.name}: ${err && err.message}`);
+    if (s.probing) return;                         // a tentativa em andamento decide o que mostrar
     s.device.close().catch(() => {});
-    console.warn('[RC2] conexão encerrada:', err && err.message);
-    setStatus('off', '🎮 Conectar RC 2');
+    const gone = err && /desconect|disconnect|no device/i.test(err.message || '');
+    if (gone) setStatus('off', '🎮 Conectar RC 2');
+    else setStatus('error', friendly(err));
   }
 
-  /** Precisa ser chamado por um clique (regra do navegador). */
+  function friendly(err) {
+    const m = (err && err.message) || String(err);
+    const n = err && err.name;
+    if (n === 'NoResponse') return err.hint;
+    if (n === 'TimeoutError') return `USB travou em "${err.step}". Feche o DJI Assistant 2, troque o cabo e veja o log 🛠.`;
+    if (n === 'SecurityError' || /access denied/i.test(m)) return 'Sem permissão no USB. No Windows instale o WinUSB (Zadig) — veja CONTROLE_RC2.md. Log: 🛠';
+    if (n === 'NetworkError') return `USB ocupado ou desconectado (${m}). Feche o DJI Assistant 2 e reconecte o cabo. Log: 🛠`;
+    return `Falha no RC 2: ${m}. Log: 🛠`;
+  }
+
+  /** Precisa ser chamado por um clique (regra do navegador). Sempre recomeça do zero. */
   async function connect() {
     if (!supported) return setStatus('error', 'Este navegador não tem WebUSB. Use Chrome ou Edge.');
+    let device;
     try {
-      await open(await navigator.usb.requestDevice({ filters: [{ vendorId: VENDOR_ID }] }));
+      device = await navigator.usb.requestDevice({ filters: [{ vendorId: VENDOR_ID }] });
     } catch (err) {
-      if (err.name !== 'NotFoundError') setStatus('error', `Falha no RC 2: ${err.message}`);   // NotFoundError = cancelado
+      if (err.name !== 'NotFoundError') {            // NotFoundError = cancelado
+        log(`requestDevice: ${err.name}: ${err.message}`);
+        setStatus('error', `Falha no RC 2: ${err.message}`);
+      }
+      return;
     }
+    await connectDevice(device);
   }
 
   /** Reconecta sozinho um controle já autorizado antes. */
   async function reconnect() {
     const devices = await navigator.usb.getDevices();
+    log(`getDevices: ${devices.length} dispositivo(s) autorizado(s)`);
     const rc = devices.find(d => d.vendorId === VENDOR_ID);
-    if (rc) await open(rc);
+    if (rc) await connectDevice(rc);
   }
 
   /** Estado atual dos sticks (-1..1) ou null quando não há leitura recente. */
   function read() {
-    return session && last && performance.now() - lastAt < STALE_MS ? last : null;
+    return session && session.gotReading && last && performance.now() - lastAt < STALE_MS ? last : null;
   }
 
-  // ---------------- Botão de status ----------------
+  // ---------------- Botão de status + painel de diagnóstico ----------------
   function setStatus(kind, text) {
     if (!ui || (ui.dataset.kind === kind && ui.textContent === text)) return;
     ui.dataset.kind = kind;
     ui.textContent = text;
+    ui.title = text;
     ui.style.borderColor = { ok: '#3ddc84', wait: '#f5c542', error: '#ff4d4f', off: '#8892b0' }[kind];
   }
 
-  function mount() {
-    ui = document.createElement('button');
-    ui.type = 'button';
-    ui.id = 'rc2-status';
-    ui.title = 'Controle DJI RC 2 (Mini 4 Pro) via USB';
-    ui.style.cssText = 'position:fixed;left:50%;bottom:4px;transform:translateX(-50%);z-index:10000;'
-      + 'max-width:92vw;padding:4px 12px;border:1px solid;border-radius:14px;background:rgba(8,12,20,.85);'
+  function mkBtn(label, title) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = title || '';
+    b.style.cssText = 'padding:4px 10px;border:1px solid #8892b0;border-radius:14px;background:rgba(8,12,20,.85);'
       + 'color:#fff;font:600 11px system-ui,sans-serif;cursor:pointer;pointer-events:auto;';
     // Não deixa o botão ficar com foco: a barra de espaço (disparo) não deve "clicar" nele.
-    ui.addEventListener('mousedown', e => e.preventDefault());
-    ui.addEventListener('click', () => { ui.blur(); if (!session) connect(); });
-    document.body.appendChild(ui);
+    b.addEventListener('mousedown', e => e.preventDefault());
+    return b;
+  }
+
+  function mount() {
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;left:50%;bottom:4px;transform:translateX(-50%);z-index:10000;'
+      + 'max-width:96vw;display:flex;gap:4px;align-items:center;pointer-events:none;';
+
+    ui = mkBtn('🎮 Conectar RC 2', 'Controle DJI RC 2 (Mini 4 Pro) via USB');
+    ui.id = 'rc2-status';
+    ui.style.maxWidth = '70vw';
+    ui.style.whiteSpace = 'normal';
+    ui.addEventListener('click', () => { ui.blur(); connect(); });
+
+    const logBtn = mkBtn('🛠', 'Diagnóstico do RC 2');
+    logBtn.addEventListener('click', () => { logBtn.blur(); toggleLog(); });
+
+    bar.appendChild(ui);
+    bar.appendChild(logBtn);
+    document.body.appendChild(bar);
+    buildLogPanel();
     setStatus('off', '🎮 Conectar RC 2');
+    log(`RC2 v2 carregado. WebUSB ${supported ? 'disponível' : 'INDISPONÍVEL'}. ${navigator.userAgent}`);
     if (!supported) return;
-    navigator.usb.addEventListener('connect', e => { if (e.device.vendorId === VENDOR_ID) open(e.device).catch(console.error); });
-    navigator.usb.addEventListener('disconnect', e => { if (session && e.device === session.device) drop(session, new Error('cabo desconectado')); });
-    reconnect().catch(err => console.warn('[RC2]', err));
+    navigator.usb.addEventListener('connect', e => {
+      if (e.device.vendorId === VENDOR_ID && !connecting && !session) connectDevice(e.device).catch(err => log(String(err)));
+    });
+    navigator.usb.addEventListener('disconnect', e => {
+      if (currentDevice === e.device || (session && e.device === session.device)) {
+        log('cabo desconectado');
+        teardown().then(() => setStatus('off', '🎮 Conectar RC 2'));
+      }
+    });
+    reconnect().catch(err => log(`reconnect: ${err && err.message}`));
+  }
+
+  function buildLogPanel() {
+    const panel = document.createElement('div');
+    panel.id = 'rc2-log';
+    panel.style.cssText = 'position:fixed;left:50%;bottom:34px;transform:translateX(-50%);z-index:10001;display:none;'
+      + 'width:min(94vw,640px);max-height:50vh;flex-direction:column;background:rgba(6,9,16,.95);color:#cfe3ff;'
+      + 'border:1px solid #3a4560;border-radius:8px;font:11px ui-monospace,Menlo,Consolas,monospace;pointer-events:auto;';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;gap:6px;align-items:center;padding:6px;border-bottom:1px solid #3a4560;';
+    axesEl = document.createElement('span');
+    axesEl.style.cssText = 'flex:1;color:#9fe3b0;';
+    axesEl.textContent = 'sticks: sem leitura';
+    const copy = mkBtn('Copiar log');
+    const clear = mkBtn('Limpar');
+    const close = mkBtn('Fechar');
+    copy.addEventListener('click', async () => {
+      const text = logLines.join('\n');
+      try { await navigator.clipboard.writeText(text); }
+      catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch (__) { /* sem suporte */ }
+        ta.remove();
+      }
+      copy.textContent = 'Copiado!'; setTimeout(() => { copy.textContent = 'Copiar log'; }, 1500);
+    });
+    clear.addEventListener('click', () => { logLines.length = 0; renderLog(); });
+    close.addEventListener('click', toggleLog);
+    head.append(axesEl, copy, clear, close);
+    logEl = document.createElement('pre');
+    logEl.style.cssText = 'margin:0;padding:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;flex:1;';
+    panel.append(head, logEl);
+    document.body.appendChild(panel);
+    setInterval(() => {
+      if (!logOpen) return;
+      const r = read();
+      axesEl.textContent = r
+        ? `sticks  roll ${r.roll.toFixed(2)}  pitch ${r.pitch.toFixed(2)}  acel ${r.throttle.toFixed(2)}  yaw ${r.yaw.toFixed(2)}`
+        : 'sticks: sem leitura';
+    }, 200);
+  }
+
+  function toggleLog() {
+    logOpen = !logOpen;
+    const panel = document.getElementById('rc2-log');
+    if (panel) panel.style.display = logOpen ? 'flex' : 'none';
+    if (logOpen) renderLog();
   }
 
   if (typeof document !== 'undefined') {
     if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
   }
 
-  const api = { read, connect, createParser, STICK_REQUEST, crc8, crc16 };
+  const api = { read, connect, createParser, STICK_REQUEST, crc8, crc16, getLog: () => logLines.join('\n'), _connectDevice: connectDevice, _cfg: CFG };
   if (typeof window !== 'undefined') window.RC2 = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();
